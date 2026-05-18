@@ -36,10 +36,11 @@ DEFAULT_UA = (
 )
 
 FEED_POST_SELECTORS = (
+    '[role="main"] a[href*="/post/"]',
+    'a[href*="/post/"]',
     "article",
     "div[role='article']",
     "div[data-testid*='post']",
-    "a[href*='/post/']",
 )
 
 
@@ -320,14 +321,31 @@ def launch_browser(playwright, browser_name: str, headless: bool):
 
 
 def _find_feed_locator(page, timeout_ms: float):
-    for selector in FEED_POST_SELECTORS:
+    """Wait for feed DOM without stalling minutes on selectors that exist but stay not-visible."""
+
+    selectors = FEED_POST_SELECTORS
+    n = max(4, len(selectors))
+    per_attached = max(1500.0, min(10_000.0, timeout_ms / n))
+
+    primary = selectors[0]
+    try:
+        page.wait_for_selector(primary, timeout=timeout_ms)
+        return page.locator(primary).first
+    except PlaywrightTimeoutError:
+        pass
+
+    for selector in selectors[1:]:
         try:
-            page.wait_for_selector(selector, timeout=timeout_ms)
+            page.wait_for_selector(selector, timeout=per_attached, state="attached")
         except PlaywrightTimeoutError:
             continue
         locator = page.locator(selector)
         if locator.count() > 0:
-            return locator
+            return locator.first
+    try:
+        page.wait_for_selector(primary, timeout=min(2500.0, timeout_ms), state="attached")
+    except PlaywrightTimeoutError:
+        pass
     return None
 
 
@@ -424,6 +442,7 @@ def collect_feed_posts(
     scroll_steps: int,
     scroll_delay_ms: float,
     timeout_ms: float,
+    debug_scroll: bool = False,
 ) -> list[dict[str, str]]:
     if max_posts <= 0:
         return []
@@ -431,6 +450,11 @@ def collect_feed_posts(
     posts: list[dict[str, str]] = []
     steps = max(0, scroll_steps)
     for step in range(steps + 1):
+        if debug_scroll:
+            print(f"feed_collect step={step}/{steps}", file=sys.stderr, flush=True)
+        if step > 0:
+            scroll_feed_container(page, debug=debug_scroll)
+            page.wait_for_timeout(scroll_delay_ms)
         batch = parse_feed_posts(page, 0, timeout_ms)
         for post in batch:
             key = post.get("url") or post.get("text") or ""
@@ -438,24 +462,375 @@ def collect_feed_posts(
                 continue
             seen.add(key)
             posts.append(post)
-            if len(posts) >= max_posts:
-                return posts
-        if step < steps:
-            scroll_feed_container(page)
-            page.wait_for_timeout(scroll_delay_ms)
-    return posts
+        if len(posts) >= max_posts and step >= steps:
+            break
+    return posts[:max_posts]
 
 
-def scroll_feed_container(page) -> None:
-    page.evaluate(
+def scroll_into_view_feed_end(page) -> dict[str, Any]:
+    """Threads virtualises the list; dragging the scrollbar is unreliable. Bringing last /post anchors
+    into view triggers the app's own scroll + load-more logic."""
+
+    anchors = page.locator('[role="main"] a[href*="/post/"]')
+    n = anchors.count()
+    if n <= 0:
+        return {"post_anchor_count": 0}
+    hi = max(0, n - 1)
+    lo = max(0, hi - 4)
+    scrolled = []
+    for j in range(lo, hi + 1):
+        try:
+            anchors.nth(j).scroll_into_view_if_needed(timeout=4000)
+            scrolled.append(j)
+        except Exception:
+            continue
+        page.wait_for_timeout(120)
+    return {"post_anchor_count": n, "scrolled_nth": scrolled}
+
+
+def focus_main_scroll_viewport(page) -> bool:
+    """Find the tallest scroll child under [role=main], focus it so keyboard/PageDown reaches the feed."""
+
+    return bool(
+        page.evaluate(
+            r"""
+            () => {
+                const root = document.querySelector('[role="main"]');
+                if (!root) return false;
+
+                const candidates = [
+                    document.querySelector("[data-column-scrollable]"),
+                    root.querySelector("[data-column-scrollable]"),
+                    root.querySelector('[role="region"]'),
+                    root.querySelector("section"),
+                    root,
+                ];
+
+                let pick = null;
+                let span = -1;
+
+                root.querySelectorAll("*").forEach((el) => {
+                    const room = el.scrollHeight - el.clientHeight;
+                    if (!(el instanceof Element) || room < 120) return;
+                    const oy = window.getComputedStyle(el).overflowY;
+                    const hidden = oy === "hidden" && window.getComputedStyle(el).overflowX === "hidden";
+                    if (!(oy === "auto" || oy === "scroll" || oy === "overlay") && !hidden) return;
+                    if (room > span) {
+                        span = room;
+                        pick = el;
+                    }
+                });
+
+                candidates.forEach((el) => {
+                    if (!(el instanceof Element)) return;
+                    const room = el.scrollHeight - el.clientHeight;
+                    if (room <= 120) return;
+                    if (room >= span || !pick) {
+                        span = room;
+                        pick = el;
+                    }
+                });
+
+                if (!pick) return false;
+
+                try {
+                    pick.setAttribute("tabindex", "-1");
+                    pick.focus({ preventScroll: true });
+                    const before = pick.scrollTop;
+                    pick.scrollTop = Math.min(
+                        pick.scrollTop + Math.floor(pick.clientHeight * 0.85),
+                        pick.scrollHeight - pick.clientHeight
+                    );
+                    return before !== pick.scrollTop || span > 0;
+                } catch (_e) {
+                    return false;
+                }
+            }
+            """
+        )
+    )
+
+
+def keyboard_scroll_feed(page, key_steps: int) -> dict[str, Any]:
+    """Send keys — focus body/main first because unfocused page often ignores arrows."""
+
+    try:
+        page.evaluate(
+            """
+            () => {
+                document.activeElement?.blur?.();
+                const m = document.querySelector('[role="main"]');
+                const t = m || document.body;
+                try {
+                    t.setAttribute('tabindex', '-1');
+                    t.focus({ preventScroll: true });
+                } catch (_e) {}
+            }
+            """
+        )
+    except Exception:
+        pass
+
+    pressed = 0
+    n = max(12, key_steps * 10)
+    n = min(n, 140)
+    for i in range(n):
+        try:
+            if i % 5 == 0:
+                page.keyboard.press("PageDown")
+            else:
+                page.keyboard.press("ArrowDown")
+            pressed += 1
+        except Exception:
+            break
+        page.wait_for_timeout(28)
+    return {"keys_pressed": pressed}
+
+
+def scroll_window_document_and_column(page) -> dict[str, Any]:
+    """Move window + document scrolling element + Threads column wrappers (often the real scroll chain)."""
+
+    return page.evaluate(
         """
         () => {
-            const steps = [600, 800, 1000, 1200, 1400];
-            const next = steps[Math.floor(Math.random() * steps.length)];
-            window.scrollTo(0, next);
+            const out = {};
+            try {
+                const col = Array.from(document.querySelectorAll('[data-column-scrollable]'));
+                let k = 0;
+                col.forEach((el) => {
+                    const span = Math.max(
+                        0,
+                        el.scrollHeight - el.clientHeight
+                    );
+                    if (span < 40) return;
+                    const lo = el.scrollTop;
+                    const jump = Math.min(3200, el.clientHeight * 3 + 240);
+                    el.scrollTop = Math.min(lo + jump, span);
+                    if (el.scrollTop !== lo) k += 1;
+                });
+                out.columns = col.length;
+                out.columns_moved = k;
+            } catch (_e) {
+                out.columns_err = String(_e);
+            }
+
+            const se = document.scrollingElement || document.documentElement || document.body;
+            if (se) {
+                const lo = se.scrollTop;
+                const cap = Math.max(0, se.scrollHeight - se.clientHeight);
+                se.scrollTop = Math.min(cap, lo + se.clientHeight * 2 + 320);
+                out.docBefore = lo;
+                out.docAfter = se.scrollTop;
+            }
+
+            const wy = window.scrollY;
+            const dy = Math.min(Math.max(innerHeight * 1.85, 1100), 4200);
+            try {
+                window.scrollBy({ left: 0, top: dy, behavior: 'instant' });
+            } catch (_eI) {
+                window.scrollBy(0, dy);
+            }
+            out.winYBefore = wy;
+            out.winYAfter = window.scrollY;
+            out.ok = true;
+            return out;
         }
         """
     )
+
+
+def bump_window_scroll_repeat(page, rounds: int) -> dict[str, Any]:
+    """Many SPA feeds still use the native window scrollbar; hammer scrollBy."""
+
+    rounds = max(4, rounds)
+    return page.evaluate(
+        """
+        (rounds) => {
+            let before = window.scrollY;
+            for (let i = 0; i < rounds; i++) {
+                const dy = Math.min(Math.max(innerHeight * 0.92, 480), 3600);
+                try {
+                    window.scrollBy({ left: 0, top: dy, behavior: 'instant' });
+                } catch (_i) {
+                    window.scrollBy(0, dy);
+                }
+                const se = document.scrollingElement || document.documentElement;
+                try {
+                    if (se && se.scrollHeight > se.clientHeight + 120) {
+                        const cap = se.scrollHeight - se.clientHeight;
+                        se.scrollTop = Math.min(cap, se.scrollTop + dy * 1.08);
+                    }
+                } catch (_e) {}
+            }
+            return { before, after: window.scrollY, rounds };
+        }
+        """,
+        rounds,
+    )
+
+
+def wheel_viewport_right_edge(page, steps: int, wheel_delta: float) -> dict[str, Any]:
+    """Wheel over the scrollbar edge (document scroll); center-of-main misses that target."""
+
+    ok = False
+    try:
+        vp = page.viewport_size
+        if vp and vp.get("width") and vp.get("height"):
+            px = max(2, int(vp["width"]) - 10)
+            py = max(120, int(vp["height"]) // 2)
+            page.mouse.move(float(px), float(py))
+            for _ in range(max(8, steps * 4)):
+                try:
+                    page.mouse.wheel(0, wheel_delta)
+                    ok = True
+                except Exception:
+                    break
+                page.wait_for_timeout(35)
+    except Exception:
+        pass
+    return {"scrollbar_edge_wheel": ok}
+
+
+def bump_multi_scroll_roots_in_main(page) -> dict[str, Any]:
+    """Nudge several deep scroll ancestors at once — one large inner div often absorbs wheel while another holds scrollTop."""
+
+    return page.evaluate(
+        """
+        () => {
+            const root = document.querySelector('[role="main"]') || document.body;
+            const rows = [];
+            root.querySelectorAll('*').forEach((el) => {
+                try {
+                    const room = el.scrollHeight - el.clientHeight;
+                    if (room < 70) return;
+                    rows.push({ el, room });
+                } catch (_e) {}
+            });
+            rows.sort((a, b) => b.room - a.room);
+            const sliced = rows.slice(0, 14);
+            let moved = 0;
+            for (const row of sliced) {
+                try {
+                    const el = row.el;
+                    const b0 = el.scrollTop;
+                    const jump = Math.min(2600, el.clientHeight * 2 + 180);
+                    el.scrollTop = Math.min(el.scrollHeight - el.clientHeight, b0 + jump);
+                    ['scroll', 'wheel'].forEach((evt) => {
+                        try {
+                            if (evt === 'wheel')
+                                el.dispatchEvent(new WheelEvent('wheel',{
+                                    bubbles: true,
+                                    cancelable: true,
+                                    deltaMode: 0,
+                                    deltaY: 1400}));
+                            else
+                                el.dispatchEvent(new Event(evt, { bubbles: true }));
+                        } catch (_e2) {}
+                    });
+                    if (el.scrollTop !== b0)
+                        moved += 1;
+                } catch (_e) {}
+            }
+            return {
+                candidates: sliced.length,
+                moved,
+                rooms: sliced.slice(0, 6).map((r) => r.room),
+            };
+        }
+        """
+    )
+
+
+def bump_largest_scrollable_in_main(page) -> dict[str, Any]:
+    """Nudge scrollTop + synthetic wheel on deepest scroll subtree (React often listens on that node)."""
+
+    return page.evaluate(
+        """
+        () => {
+            const root = document.querySelector('[role="main"]') || document.body;
+            let best = null;
+            let room = -1;
+            root.querySelectorAll('*').forEach((el) => {
+                const r = el.scrollHeight - el.clientHeight;
+                if (r <= room || r < 80) return;
+                room = r;
+                best = el;
+            });
+            if (!best || room < 80) return { ok: false, room };
+
+            const b0 = best.scrollTop;
+            const jump = Math.min(1800, best.clientHeight * 2);
+            best.scrollTop = Math.min(b0 + jump, best.scrollHeight - best.clientHeight);
+            const b1 = best.scrollTop;
+            ['scroll','wheel'].forEach((evt) => {
+                try {
+                    if (evt === 'wheel')
+                        best.dispatchEvent(new WheelEvent('wheel',{
+                            bubbles:true,cancelable:true,deltaMode:0,deltaY:1100}));
+                    else
+                        best.dispatchEvent(new Event(evt, { bubbles: true }));
+                } catch (_e) {}
+            });
+            return { ok: true, before: b0, after: b1, room };
+        }
+        """
+    )
+
+
+def mild_wheel_fallback(page, wheel_delta: float, steps: int) -> dict[str, Any]:
+    moved = False
+    try:
+        loc = page.locator('[role="main"]').first
+        if loc.count() > 0:
+            box = loc.bounding_box()
+            if box:
+                px = box["x"] + min(box["width"] * 0.52, box["width"] - 8)
+                py = box["y"] + min(box["height"] * 0.55, box["height"] - 8)
+                page.mouse.move(px, py)
+    except Exception:
+        pass
+    for _ in range(max(3, steps // 3)):
+        try:
+            page.mouse.wheel(0, wheel_delta)
+            moved = True
+        except Exception:
+            break
+        page.wait_for_timeout(55)
+    return {"wheel_moves": moved}
+
+
+def scroll_feed_container(
+    page,
+    *,
+    wheel_delta: float = 950.0,
+    wheel_steps: int = 8,
+    debug: bool = False,
+) -> None:
+    """
+    Multi-strategy scroll for Threads feeds (wheel-only often insufficient).
+
+    1) Scroll last /post/ links into view (virtualised list).
+    2) Bump window/document + [data-column-scrollable].
+    3) Bump multiple large scroll ancestors in main.
+    4) Largest-subtree bump + viewport focus helpers.
+    5) Keyboard PageDown/ArrowDown.
+    6) Wheel near right edge (scrollbar), then wheel in main bbox.
+    """
+
+    report: dict[str, Any] = {}
+
+    report["anchors"] = scroll_into_view_feed_end(page)
+    report["window_doc"] = scroll_window_document_and_column(page)
+    report["window_repeat"] = bump_window_scroll_repeat(page, rounds=max(8, wheel_steps * 3))
+    report["multi_bump"] = bump_multi_scroll_roots_in_main(page)
+    report["bump"] = bump_largest_scrollable_in_main(page)
+    report["focus_ok"] = focus_main_scroll_viewport(page)
+    report["keyboard"] = keyboard_scroll_feed(page, wheel_steps)
+    report["edge_wheel"] = wheel_viewport_right_edge(page, wheel_steps, wheel_delta)
+    report["wheel"] = mild_wheel_fallback(page, wheel_delta=wheel_delta, steps=wheel_steps)
+
+    if debug:
+        print(f"scroll_debug_multi={report!r}", file=sys.stderr, flush=True)
 
 
 def main() -> None:
@@ -486,6 +861,11 @@ def main() -> None:
         "--verbose-cookies",
         action="store_true",
         help="Print cookie load errors from Playwright (no secret values)",
+    )
+    ap.add_argument(
+        "--debug-scroll",
+        action="store_true",
+        help="Print scroll diagnostics (wheel / JS metrics) to stderr",
     )
     args = ap.parse_args()
 
@@ -525,6 +905,8 @@ def main() -> None:
             print(f"context_cookies_count~={n}", file=sys.stderr)
         page = context.new_page()
         page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        print("waiting 20s after login before scrolling...")
+        page.wait_for_timeout(20000)
         try:
             ok = wait_for_selectors(page, args.wait_selector, timeout_ms) if args.wait_selector else True
         except PlaywrightTimeoutError:
@@ -538,6 +920,7 @@ def main() -> None:
                 args.scroll,
                 args.scroll_delay * 1000,
                 timeout_ms,
+                debug_scroll=args.debug_scroll,
             )
             if posts:
                 print("\n--- feed posts ---\n")
