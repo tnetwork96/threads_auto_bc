@@ -1,0 +1,21 @@
+# Headless LM Studio (llmster) — Technical Preview, CPU-only (x86).
+# API: http://localhost:1234 — xem https://lmstudio.ai/docs/developer
+#
+# Khởi động: docker compose -f docker-compose.lmstudio.yml up -d
+# Tải model (từ máy host, cần cài LM Studio CLI `lms` hoặc dùng docker exec):
+#   docker compose -f docker-compose.lmstudio.yml exec lmstudio lms get google/gemma-3-1b
+#   docker compose -f docker-compose.lmstudio.yml exec lmstudio lms load google/gemma-3-1b
+
+services:
+  lmstudio:
+    image: lmstudio/llmster-preview:cpu
+    container_name: lmstudio-llmster
+    ports:
+      - "1234:1234"
+    volumes:
+      # Giữ model & cấu hình giữa các lần chạy (~/.lmstudio trên Linux trong container)
+      - lmstudio_data:/root/.lmstudio
+    restart: unless-stopped
+
+volumes:
+  lmstudio_data:
